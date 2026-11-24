@@ -69,6 +69,19 @@ const getDashboardSummary = asyncHandler(async (req, res) => {
   const prev30Window = { createdAt: { $gte: sixtyDaysAgo, $lt: thirtyDaysAgo } };
   const monthKeys = buildMonthKeys();
 
+  // "Active student" = the same rule the Students page uses: stored status Active, or a student marked
+  // Inactive / Completed who still has a running class (the class wins). Counting only the stored status
+  // made this card one lower than the Students page.
+  const runningClassStudents = Enrollment.distinct('student', { status: 'active' });
+  const activeStudentFilter = (ids) => ({
+    $or: [
+      { enrollmentStatus: 'active' },
+      { enrollmentStatus: { $in: ['inactive', 'completed'] }, _id: { $in: ids } },
+    ],
+  });
+  const countActive = (extra = {}) =>
+    runningClassStudents.then((ids) => StudentProfile.countDocuments({ ...activeStudentFilter(ids), ...extra }));
+
   const [
     totalStudents,
     activeStudents,
@@ -99,7 +112,7 @@ const getDashboardSummary = asyncHandler(async (req, res) => {
     enrollmentSeries,
   ] = await Promise.all([
     StudentProfile.countDocuments(),
-    StudentProfile.countDocuments({ enrollmentStatus: 'active' }),
+    countActive(),
     StudentProfile.countDocuments({ enrollmentStatus: 'pending' }),
     StudentProfile.countDocuments({ createdAt: { $gte: thirtyDaysAgo } }),
     TeacherProfile.countDocuments({ isActive: true }),
@@ -178,7 +191,7 @@ const getDashboardSummary = asyncHandler(async (req, res) => {
     ]),
     getLowAttendanceAlerts(),
     StudentProfile.countDocuments(before30),
-    StudentProfile.countDocuments({ enrollmentStatus: 'active', ...before30 }),
+    countActive(before30),
     StudentProfile.countDocuments(prev30Window),
     TeacherProfile.countDocuments({ isActive: true, ...before30 }),
     Course.countDocuments({ isActive: true, ...before30 }),
@@ -186,7 +199,7 @@ const getDashboardSummary = asyncHandler(async (req, res) => {
     Enrollment.countDocuments({ createdAt: { $gte: thirtyDaysAgo } }),
     Enrollment.countDocuments(prev30Window),
     monthlySeries(StudentProfile, monthKeys),
-    monthlySeries(StudentProfile, monthKeys, { enrollmentStatus: 'active' }),
+    runningClassStudents.then((ids) => monthlySeries(StudentProfile, monthKeys, activeStudentFilter(ids))),
     monthlySeries(TeacherProfile, monthKeys, { isActive: true }),
     monthlySeries(Course, monthKeys, { isActive: true }),
     monthlySeries(Batch, monthKeys, { isActive: true }),
