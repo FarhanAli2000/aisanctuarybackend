@@ -72,7 +72,8 @@ const getDashboardSummary = asyncHandler(async (req, res) => {
   // "Active student" = the same rule the Students page uses: stored status Active, or a student marked
   // Inactive / Completed who still has a running class (the class wins). Counting only the stored status
   // made this card one lower than the Students page.
-  const runningClassStudents = Enrollment.distinct('student', { status: 'active' });
+  // .exec() gives a real Promise: a mongoose Query may only be executed once, but this is reused three times.
+  const runningClassStudents = Enrollment.distinct('student', { status: 'active' }).exec();
   const activeStudentFilter = (ids) => ({
     $or: [
       { enrollmentStatus: 'active' },
