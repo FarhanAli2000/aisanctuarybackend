@@ -27,6 +27,10 @@ const myTeacherProfile = async (user) => (user.role === 'teacher' ? TeacherProfi
 
 const round1 = (n) => Math.round(n * 10) / 10;
 
+// A running class is due for a (new) teacher rating when it was never rated, or not for this many days.
+const RATING_REMINDER_DAYS = 30;
+const DAY_MS = 24 * 60 * 60 * 1000;
+
 // Builds the performance rows for the given students. `teacher` (a TeacherProfile) is set when a
 // teacher is asking: they can evaluate only the classes they teach, and only see evaluations of those.
 const buildRows = async (studentIds, { teacher = null, withHistory = false } = {}) => {
@@ -104,6 +108,7 @@ const buildRows = async (studentIds, { teacher = null, withHistory = false } = {
         sessions: t ? t.total : 0,
         present: t ? t.present : 0,
         evalAverage: latest ? round1(evaluationAverage(latest.ratings)) : null,
+        lastRatedAt: latest ? latest.createdAt : null,
         latestEvaluation: latest && (!teacherId || isMine) ? evalView(latest, en.course?.title || '') : null,
         evaluated: Boolean(latest),
         canEvaluate: Boolean(teacherId) && isMine && en.status !== 'dropped',
@@ -216,6 +221,15 @@ const getActivePerformance = asyncHandler(async (req, res) => {
     const sessions = current.reduce((sum, e) => sum + (e.sessions || 0), 0);
     const present = current.reduce((sum, e) => sum + (e.present || 0), 0);
     const rated = current.filter((e) => e.evalAverage != null);
+    // Reminder: which running classes need a rating now. A teacher is only reminded about their own classes.
+    const now = Date.now();
+    const enrollmentsOut = current.map((e) => {
+      const last = e.lastRatedAt ? new Date(e.lastRatedAt).getTime() : null;
+      const daysSince = last == null ? null : Math.floor((now - last) / DAY_MS);
+      return { ...e, daysSinceRating: daysSince, ratingDue: last == null || daysSince >= RATING_REMINDER_DAYS };
+    });
+    const due = enrollmentsOut.filter((e) => e.ratingDue && (!teacher || e.canEvaluate)).length;
+    const lastRated = enrollmentsOut.filter((e) => e.daysSinceRating != null).map((e) => e.daysSinceRating);
     const rating = rated.length ? rated.reduce((sum, e) => sum + e.evalAverage, 0) / rated.length : null;
     const result = computeScore(
       { attendance: { present, total: sessions }, enrollments: [], evaluationAvg: rating, placementStatus: 'not_yet' },
@@ -228,12 +242,14 @@ const getActivePerformance = asyncHandler(async (req, res) => {
       attendance: { percent: sessions > 0 ? round1((present / sessions) * 100) : null, sessions },
       evaluationAverage: rating == null ? null : round1(rating),
       unrated: current.length - rated.length,
+      due,
+      daysSinceRating: lastRated.length ? Math.min(...lastRated) : null,
       score: result.score,
       band: result.band,
-      enrollments: current,
+      enrollments: enrollmentsOut,
     };
   });
-  res.json({ success: true, count: data.length, weights: w, data });
+  res.json({ success: true, count: data.length, weights: w, reminderDays: RATING_REMINDER_DAYS, dueStudents: data.filter((r) => r.due > 0).length, data });
 });
 
 // @desc    One student's performance with the full evaluation history
