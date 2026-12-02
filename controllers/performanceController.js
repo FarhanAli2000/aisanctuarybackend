@@ -102,6 +102,8 @@ const buildRows = async (studentIds, { teacher = null, withHistory = false } = {
         teacherName: en.teacher?.user?.name || '',
         attendancePercent: t && t.total > 0 ? round1((t.present / t.total) * 100) : null,
         sessions: t ? t.total : 0,
+        present: t ? t.present : 0,
+        evalAverage: latest ? round1(evaluationAverage(latest.ratings)) : null,
         latestEvaluation: latest && (!teacherId || isMine) ? evalView(latest, en.course?.title || '') : null,
         evaluated: Boolean(latest),
         canEvaluate: Boolean(teacherId) && isMine && en.status !== 'dropped',
@@ -174,6 +176,64 @@ const getPerformance = asyncHandler(async (req, res) => {
   const rows = await buildRows(ids, { teacher });
   const weights = await loadWeights();
   res.json({ success: true, count: rows.length, weights, data: rows });
+});
+
+// Active students: the ones the dashboard and the Students page count as active. A teacher sees those who
+// are in one of their running classes.
+const activeStudentIds = async (user) => {
+  const running = await Enrollment.distinct('student', { status: 'active' });
+  const filter = {
+    $or: [
+      { enrollmentStatus: 'active' },
+      { enrollmentStatus: { $in: ['inactive', 'completed'] }, _id: { $in: running } },
+    ],
+  };
+  const all = (await StudentProfile.distinct('_id', filter)).map(String);
+  if (user.role === 'teacher') {
+    const teacher = await myTeacherProfile(user);
+    if (!teacher) return { teacher: null, ids: [] };
+    const mine = (await Enrollment.distinct('student', { teacher: teacher._id, status: 'active' })).map(String);
+    return { teacher, ids: all.filter((id) => mine.includes(id)) };
+  }
+  return { teacher: null, ids: all };
+};
+
+// @desc    Performance of ACTIVE students, from their attendance and teacher rating in the classes they
+//          are taking now (job and completed-class data are not part of this score)
+// @route   GET /api/performance/active
+// @access  Private/Admin, Founder, Teacher
+const getActivePerformance = asyncHandler(async (req, res) => {
+  const { teacher, ids } = await activeStudentIds(req.user);
+  const rows = await buildRows(ids, { teacher });
+  const weights = await loadWeights();
+  // Only attendance and teacher rating count here, in the same proportion as in the main score.
+  const w = weights.attendance + weights.evaluation > 0
+    ? { attendance: weights.attendance, evaluation: weights.evaluation }
+    : { attendance: 1, evaluation: 1 };
+
+  const data = rows.map((row) => {
+    const current = row.enrollments.filter((e) => e.status === 'active');
+    const sessions = current.reduce((sum, e) => sum + (e.sessions || 0), 0);
+    const present = current.reduce((sum, e) => sum + (e.present || 0), 0);
+    const rated = current.filter((e) => e.evalAverage != null);
+    const rating = rated.length ? rated.reduce((sum, e) => sum + e.evalAverage, 0) / rated.length : null;
+    const result = computeScore(
+      { attendance: { present, total: sessions }, enrollments: [], evaluationAvg: rating, placementStatus: 'not_yet' },
+      { attendance: w.attendance, classes: 0, evaluation: w.evaluation, placement: 0 }
+    );
+    return {
+      studentId: row.studentId,
+      name: row.name,
+      email: row.email,
+      attendance: { percent: sessions > 0 ? round1((present / sessions) * 100) : null, sessions },
+      evaluationAverage: rating == null ? null : round1(rating),
+      unrated: current.length - rated.length,
+      score: result.score,
+      band: result.band,
+      enrollments: current,
+    };
+  });
+  res.json({ success: true, count: data.length, weights: w, data });
 });
 
 // @desc    One student's performance with the full evaluation history
@@ -329,6 +389,7 @@ const updateSettings = asyncHandler(async (req, res) => {
 
 module.exports = {
   getPerformance,
+  getActivePerformance,
   getStudentPerformance,
   createEvaluation,
   savePlacement,

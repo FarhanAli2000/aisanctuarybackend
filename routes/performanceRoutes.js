@@ -2,6 +2,7 @@ const express = require('express');
 const router = express.Router();
 const {
   getPerformance,
+  getActivePerformance,
   getStudentPerformance,
   createEvaluation,
   savePlacement,
@@ -21,6 +22,7 @@ router.post('/evaluations', allowRoles('teacher'), createEvaluation);
 router.put('/placement/:studentId', allowRoles('admin', 'teacher'), savePlacement);
 
 router.get('/', viewers, getPerformance);
+router.get('/active', viewers, getActivePerformance);
 router.get('/:studentId', viewers, getStudentPerformance);
 
 module.exports = router;
