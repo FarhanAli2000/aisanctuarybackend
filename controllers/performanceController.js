@@ -252,7 +252,8 @@ const getActivePerformance = asyncHandler(async (req, res) => {
   res.json({ success: true, count: data.length, weights: w, reminderDays: RATING_REMINDER_DAYS, dueStudents: data.filter((r) => r.due > 0).length, data });
 });
 
-// @desc    The logged-in student's own performance (score, band, attendance only: no ratings or comments)
+// @desc    The logged-in student's own performance (score, band, attendance only: no ratings or comments).
+//          Running classes: attendance + teacher rating. Finished all classes: the overall score.
 // @route   GET /api/performance/me
 // @access  Private/Student
 const getMyPerformance = asyncHandler(async (req, res) => {
@@ -264,7 +265,13 @@ const getMyPerformance = asyncHandler(async (req, res) => {
     ? { attendance: weights.attendance, evaluation: weights.evaluation }
     : { attendance: 1, evaluation: 1 };
   const current = (row ? row.enrollments : []).filter((e) => e.status === 'active');
-  if (!current.length) return res.json({ success: true, data: { score: null, band: 'new', attendance: { percent: null, sessions: 0 } } });
+  if (!current.length) {
+    // No running class: a student who has finished classes sees the overall score (attendance, classes, ratings, placement)
+    if (row && row.counts.completed > 0) {
+      return res.json({ success: true, data: { score: row.score, band: row.band, overall: true, attendance: row.attendance } });
+    }
+    return res.json({ success: true, data: { score: null, band: 'new', attendance: { percent: null, sessions: 0 } } });
+  }
   const sessions = current.reduce((sum, e) => sum + (e.sessions || 0), 0);
   const present = current.reduce((sum, e) => sum + (e.present || 0), 0);
   const rated = current.filter((e) => e.evalAverage != null);
