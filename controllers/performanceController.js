@@ -252,6 +252,30 @@ const getActivePerformance = asyncHandler(async (req, res) => {
   res.json({ success: true, count: data.length, weights: w, reminderDays: RATING_REMINDER_DAYS, dueStudents: data.filter((r) => r.due > 0).length, data });
 });
 
+// @desc    The logged-in student's own performance (score, band, attendance only: no ratings or comments)
+// @route   GET /api/performance/me
+// @access  Private/Student
+const getMyPerformance = asyncHandler(async (req, res) => {
+  const profile = await StudentProfile.findOne({ user: req.user._id }).select('_id').lean();
+  if (!profile) return res.json({ success: true, data: { score: null, band: 'new', attendance: { percent: null, sessions: 0 } } });
+  const [row] = await buildRows([profile._id]);
+  const weights = await loadWeights();
+  const w = weights.attendance + weights.evaluation > 0
+    ? { attendance: weights.attendance, evaluation: weights.evaluation }
+    : { attendance: 1, evaluation: 1 };
+  const current = (row ? row.enrollments : []).filter((e) => e.status === 'active');
+  if (!current.length) return res.json({ success: true, data: { score: null, band: 'new', attendance: { percent: null, sessions: 0 } } });
+  const sessions = current.reduce((sum, e) => sum + (e.sessions || 0), 0);
+  const present = current.reduce((sum, e) => sum + (e.present || 0), 0);
+  const rated = current.filter((e) => e.evalAverage != null);
+  const rating = rated.length ? rated.reduce((sum, e) => sum + e.evalAverage, 0) / rated.length : null;
+  const result = computeScore(
+    { attendance: { present, total: sessions }, enrollments: [], evaluationAvg: rating, placementStatus: 'not_yet' },
+    { attendance: w.attendance, classes: 0, evaluation: w.evaluation, placement: 0 }
+  );
+  res.json({ success: true, data: { score: result.score, band: result.band, attendance: { percent: sessions > 0 ? round1((present / sessions) * 100) : null, sessions } } });
+});
+
 // @desc    One student's performance with the full evaluation history
 // @route   GET /api/performance/:studentId
 // @access  Private/Admin, Founder, Teacher
@@ -406,6 +430,7 @@ const updateSettings = asyncHandler(async (req, res) => {
 module.exports = {
   getPerformance,
   getActivePerformance,
+  getMyPerformance,
   getStudentPerformance,
   createEvaluation,
   savePlacement,
