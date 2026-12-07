@@ -183,9 +183,15 @@ const getPerformance = asyncHandler(async (req, res) => {
   res.json({ success: true, count: rows.length, weights, data: rows });
 });
 
-// Active students: the ones the dashboard and the Students page count as active. A teacher sees those who
-// are in one of their running classes.
+// Active students: the ones the dashboard and the Students page count as active. A teacher sees every
+// student in one of their running classes, even if the student's own status was never switched to active.
 const activeStudentIds = async (user) => {
+  if (user.role === 'teacher') {
+    const teacher = await myTeacherProfile(user);
+    if (!teacher) return { teacher: null, ids: [] };
+    const mine = (await Enrollment.distinct('student', { teacher: teacher._id, status: 'active' })).map(String);
+    return { teacher, ids: mine };
+  }
   const running = await Enrollment.distinct('student', { status: 'active' });
   const filter = {
     $or: [
@@ -194,12 +200,6 @@ const activeStudentIds = async (user) => {
     ],
   };
   const all = (await StudentProfile.distinct('_id', filter)).map(String);
-  if (user.role === 'teacher') {
-    const teacher = await myTeacherProfile(user);
-    if (!teacher) return { teacher: null, ids: [] };
-    const mine = (await Enrollment.distinct('student', { teacher: teacher._id, status: 'active' })).map(String);
-    return { teacher, ids: all.filter((id) => mine.includes(id)) };
-  }
   return { teacher: null, ids: all };
 };
 
@@ -217,7 +217,8 @@ const getActivePerformance = asyncHandler(async (req, res) => {
     : { attendance: 1, evaluation: 1 };
 
   const data = rows.map((row) => {
-    const current = row.enrollments.filter((e) => e.status === 'active');
+    // A teacher scores only the classes they teach. Other teachers' classes stay out of this number.
+    const current = row.enrollments.filter((e) => e.status === 'active' && (!teacher || e.canEvaluate));
     const sessions = current.reduce((sum, e) => sum + (e.sessions || 0), 0);
     const present = current.reduce((sum, e) => sum + (e.present || 0), 0);
     const rated = current.filter((e) => e.evalAverage != null);

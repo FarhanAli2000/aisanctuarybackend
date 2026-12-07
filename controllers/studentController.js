@@ -1,6 +1,8 @@
 const asyncHandler = require('express-async-handler');
 const User = require('../models/User');
 const StudentProfile = require('../models/StudentProfile');
+const TeacherProfile = require('../models/TeacherProfile');
+const Enrollment = require('../models/Enrollment');
 const AuditLog = require('../models/AuditLog');
 const triggerN8n = require('../utils/triggerN8n');
 const { deleteStudentByProfile } = require('../utils/deleteStudent');
@@ -133,6 +135,15 @@ const getStudents = asyncHandler(async (req, res) => {
   const match = {};
   if (status) match.enrollmentStatus = status;
 
+  // A teacher only sees the students sitting in their own running classes.
+  if (req.user.role === 'teacher') {
+    const teacher = await TeacherProfile.findOne({ user: req.user._id }).select('_id').lean();
+    const studentIds = teacher
+      ? await Enrollment.distinct('student', { teacher: teacher._id, status: 'active' })
+      : [];
+    match._id = { $in: studentIds };
+  }
+
   const pipeline = [
     { $match: match },
     { $sort: { createdAt: -1 } },
@@ -208,6 +219,16 @@ const getStudentById = asyncHandler(async (req, res) => {
   if (req.user.role === 'student' && String(student.user._id) !== String(req.user._id)) {
     res.status(403);
     throw new Error('Not authorized to view this profile');
+  }
+
+  if (req.user.role === 'teacher') {
+    const teacher = await TeacherProfile.findOne({ user: req.user._id }).select('_id').lean();
+    const teaches =
+      teacher && (await Enrollment.exists({ student: student._id, teacher: teacher._id, status: 'active' }));
+    if (!teaches) {
+      res.status(403);
+      throw new Error('Not authorized to view this student');
+    }
   }
 
   const obj = student.toObject();
