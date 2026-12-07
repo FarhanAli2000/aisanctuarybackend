@@ -9,10 +9,11 @@ const PerformanceSetting = require('../models/PerformanceSetting');
 const { attendanceTotalsByEnrollment } = require('../utils/attendanceStats');
 const {
   DEFAULT_WEIGHTS,
+  REGULAR_WEIGHTS,
   RATING_KEYS,
   evaluationAverage,
   normaliseWeights,
-  computeScore,
+  overallScore,
 } = require('../utils/performanceScore');
 
 const PLACEMENT_STATUSES = ['not_yet', 'looking', 'interview', 'placed'];
@@ -34,7 +35,7 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 // Builds the performance rows for the given students. `teacher` (a TeacherProfile) is set when a
 // teacher is asking: they can evaluate only the classes they teach, and only see evaluations of those.
 const buildRows = async (studentIds, { teacher = null, withHistory = false } = {}) => {
-  const [students, enrollments, evaluations, placements, weights] = await Promise.all([
+  const [students, enrollments, evaluations, placements] = await Promise.all([
     StudentProfile.find({ _id: { $in: studentIds } }).populate('user', 'name email phone').lean(),
     Enrollment.find({ student: { $in: studentIds } })
       .populate('course', 'title')
@@ -45,7 +46,6 @@ const buildRows = async (studentIds, { teacher = null, withHistory = false } = {
       .sort({ createdAt: -1 })
       .lean(),
     StudentPlacement.find({ student: { $in: studentIds } }).lean(),
-    loadWeights(),
   ]);
 
   const totals = await attendanceTotalsByEnrollment(enrollments.map((e) => e._id));
@@ -82,20 +82,12 @@ const buildRows = async (studentIds, { teacher = null, withHistory = false } = {
     const sid = String(s._id);
     const own = enrollmentsByStudent.get(sid) || [];
 
-    let present = 0;
-    let total = 0;
-    const latestAverages = [];
     const history = [];
 
     const enrollmentRows = own.map((en) => {
       const t = totals.get(String(en._id));
-      if (t) {
-        present += t.present;
-        total += t.total;
-      }
       const evs = evalsByEnrollment.get(String(en._id)) || [];
       const latest = evs[0] || null;
-      if (latest) latestAverages.push(evaluationAverage(latest.ratings));
       const isMine = teacherId ? String(en.teacher?._id || en.teacher) === teacherId : false;
       if (withHistory && (!teacherId || isMine)) evs.forEach((ev) => history.push(evalView(ev, en.course?.title || '')));
       return {
@@ -116,19 +108,23 @@ const buildRows = async (studentIds, { teacher = null, withHistory = false } = {
     });
 
     const placement = placementByStudent.get(sid) || null;
-    const evaluationAvg = latestAverages.length
-      ? latestAverages.reduce((a, b) => a + b, 0) / latestAverages.length
+    // A teacher is scored only on the classes they teach. Everyone else uses every class.
+    const scoped = teacherId ? enrollmentRows.filter((e) => e.canEvaluate) : enrollmentRows;
+    const studying = scoped.some((e) => e.status === 'active');
+    const scopedSessions = scoped.reduce((sum, e) => sum + (e.sessions || 0), 0);
+    const scopedPresent = scoped.reduce((sum, e) => sum + (e.present || 0), 0);
+    const ratedScoped = scoped.filter((e) => e.evalAverage != null);
+    const evaluationAvg = ratedScoped.length
+      ? ratedScoped.reduce((sum, e) => sum + e.evalAverage, 0) / ratedScoped.length
       : null;
 
-    const result = computeScore(
-      {
-        attendance: { present, total },
-        enrollments: own,
-        evaluationAvg,
-        placementStatus: placement?.status || 'not_yet',
-      },
-      weights
-    );
+    const result = overallScore({
+      attendance: { present: scopedPresent, total: scopedSessions },
+      enrollments: scoped,
+      evaluationAvg,
+      placementStatus: placement?.status || 'not_yet',
+      studying,
+    });
 
     return {
       studentId: s._id,
@@ -140,8 +136,9 @@ const buildRows = async (studentIds, { teacher = null, withHistory = false } = {
         completed: own.filter((e) => e.status === 'completed').length,
         dropped: own.filter((e) => e.status === 'dropped').length,
       },
-      attendance: { percent: total > 0 ? round1((present / total) * 100) : null, sessions: total },
+      attendance: { percent: scopedSessions > 0 ? round1((scopedPresent / scopedSessions) * 100) : null, sessions: scopedSessions },
       evaluationAverage: evaluationAvg == null ? null : round1(evaluationAvg),
+      includesJob: !studying && scoped.some((e) => e.status === 'completed'),
       placement: placement
         ? {
             status: placement.status,
@@ -203,26 +200,16 @@ const activeStudentIds = async (user) => {
   return { teacher: null, ids: all };
 };
 
-// @desc    Performance of ACTIVE students, from their attendance and teacher rating in the classes they
-//          are taking now (job and completed-class data are not part of this score)
+// @desc    Performance of ACTIVE students. Score is courses 20% + attendance 40% + teacher evaluation 40%.
+//          Job is not part of this score. A teacher is reminded only about their own classes.
 // @route   GET /api/performance/active
 // @access  Private/Admin, Founder, Teacher
 const getActivePerformance = asyncHandler(async (req, res) => {
   const { teacher, ids } = await activeStudentIds(req.user);
   const rows = await buildRows(ids, { teacher });
-  const weights = await loadWeights();
-  // Only attendance and teacher rating count here, in the same proportion as in the main score.
-  const w = weights.attendance + weights.evaluation > 0
-    ? { attendance: weights.attendance, evaluation: weights.evaluation }
-    : { attendance: 1, evaluation: 1 };
 
   const data = rows.map((row) => {
-    // A teacher scores only the classes they teach. Other teachers' classes stay out of this number.
     const current = row.enrollments.filter((e) => e.status === 'active' && (!teacher || e.canEvaluate));
-    const sessions = current.reduce((sum, e) => sum + (e.sessions || 0), 0);
-    const present = current.reduce((sum, e) => sum + (e.present || 0), 0);
-    const rated = current.filter((e) => e.evalAverage != null);
-    // Reminder: which running classes need a rating now. A teacher is only reminded about their own classes.
     const now = Date.now();
     const enrollmentsOut = current.map((e) => {
       const last = e.lastRatedAt ? new Date(e.lastRatedAt).getTime() : null;
@@ -231,57 +218,52 @@ const getActivePerformance = asyncHandler(async (req, res) => {
     });
     const due = enrollmentsOut.filter((e) => e.ratingDue && (!teacher || e.canEvaluate)).length;
     const lastRated = enrollmentsOut.filter((e) => e.daysSinceRating != null).map((e) => e.daysSinceRating);
-    const rating = rated.length ? rated.reduce((sum, e) => sum + e.evalAverage, 0) / rated.length : null;
-    const result = computeScore(
-      { attendance: { present, total: sessions }, enrollments: [], evaluationAvg: rating, placementStatus: 'not_yet' },
-      { attendance: w.attendance, classes: 0, evaluation: w.evaluation, placement: 0 }
-    );
     return {
       studentId: row.studentId,
       name: row.name,
       email: row.email,
-      attendance: { percent: sessions > 0 ? round1((present / sessions) * 100) : null, sessions },
-      evaluationAverage: rating == null ? null : round1(rating),
-      unrated: current.length - rated.length,
+      attendance: row.attendance,
+      evaluationAverage: row.evaluationAverage,
+      includesJob: false,
+      unrated: current.filter((e) => e.evalAverage == null).length,
       due,
       daysSinceRating: lastRated.length ? Math.min(...lastRated) : null,
-      score: result.score,
-      band: result.band,
+      score: row.score,
+      band: row.band,
       enrollments: enrollmentsOut,
     };
   });
-  res.json({ success: true, count: data.length, weights: w, reminderDays: RATING_REMINDER_DAYS, dueStudents: data.filter((r) => r.due > 0).length, data });
+  res.json({
+    success: true,
+    count: data.length,
+    weights: REGULAR_WEIGHTS,
+    reminderDays: RATING_REMINDER_DAYS,
+    dueStudents: data.filter((r) => r.due > 0).length,
+    data,
+  });
 });
 
-// @desc    The logged-in student's own performance (score, band, attendance only: no ratings or comments).
-//          Running classes: attendance + teacher rating. Finished all classes: the overall score.
+// @desc    The logged-in student's own performance (score and attendance, no ratings or comments).
+//          Still studying: courses 20%, attendance 40%, teacher evaluation 40%.
+//          Finished every class: those parts plus job at 20%.
 // @route   GET /api/performance/me
 // @access  Private/Student
 const getMyPerformance = asyncHandler(async (req, res) => {
   const profile = await StudentProfile.findOne({ user: req.user._id }).select('_id').lean();
   if (!profile) return res.json({ success: true, data: { score: null, band: 'new', attendance: { percent: null, sessions: 0 } } });
   const [row] = await buildRows([profile._id]);
-  const weights = await loadWeights();
-  const w = weights.attendance + weights.evaluation > 0
-    ? { attendance: weights.attendance, evaluation: weights.evaluation }
-    : { attendance: 1, evaluation: 1 };
-  const current = (row ? row.enrollments : []).filter((e) => e.status === 'active');
-  if (!current.length) {
-    // No running class: a student who has finished classes sees the overall score (attendance, classes, ratings, placement)
-    if (row && row.counts.completed > 0) {
-      return res.json({ success: true, data: { score: row.score, band: row.band, overall: true, attendance: row.attendance } });
-    }
+  if (!row || (row.counts.active === 0 && row.counts.completed === 0)) {
     return res.json({ success: true, data: { score: null, band: 'new', attendance: { percent: null, sessions: 0 } } });
   }
-  const sessions = current.reduce((sum, e) => sum + (e.sessions || 0), 0);
-  const present = current.reduce((sum, e) => sum + (e.present || 0), 0);
-  const rated = current.filter((e) => e.evalAverage != null);
-  const rating = rated.length ? rated.reduce((sum, e) => sum + e.evalAverage, 0) / rated.length : null;
-  const result = computeScore(
-    { attendance: { present, total: sessions }, enrollments: [], evaluationAvg: rating, placementStatus: 'not_yet' },
-    { attendance: w.attendance, classes: 0, evaluation: w.evaluation, placement: 0 }
-  );
-  res.json({ success: true, data: { score: result.score, band: result.band, attendance: { percent: sessions > 0 ? round1((present / sessions) * 100) : null, sessions } } });
+  res.json({
+    success: true,
+    data: {
+      score: row.score,
+      band: row.band,
+      overall: Boolean(row.includesJob),
+      attendance: row.attendance,
+    },
+  });
 });
 
 // @desc    One student's performance with the full evaluation history
