@@ -3,8 +3,8 @@ const path = require('path');
 const asyncHandler = require('express-async-handler');
 const mongoose = require('mongoose');
 const Quiz = require('../models/Quiz');
+const { QUIZ_TOTAL_MARKS } = require('../models/Quiz');
 const QuizResult = require('../models/QuizResult');
-const ClassEvalMode = require('../models/ClassEvalMode');
 const TeacherProfile = require('../models/TeacherProfile');
 const StudentProfile = require('../models/StudentProfile');
 const Enrollment = require('../models/Enrollment');
@@ -28,7 +28,7 @@ const classStudents = async (teacherId, courseId) => {
   return Array.from(seen.values()).sort((a, b) => a.name.localeCompare(b.name));
 };
 
-// @desc    Quizzes the viewer may see, plus (for a teacher) how each class is evaluated
+// @desc    Quizzes the viewer may see, plus (for a teacher) their classes and students
 // @route   GET /api/quizzes
 // @access  Private/Teacher, Student, Admin, Founder
 const listQuizzes = asyncHandler(async (req, res) => {
@@ -82,21 +82,15 @@ const listQuizzes = asyncHandler(async (req, res) => {
   enrollments.forEach((en) => {
     const courseId = String(en.course?._id || en.course);
     if (!classMap.has(courseId)) {
-      classMap.set(courseId, { courseId: en.course?._id || en.course, courseTitle: en.course?.title || 'Class', teacherId: en.teacher });
+      classMap.set(courseId, { courseId: en.course?._id || en.course, courseTitle: en.course?.title || 'Class' });
     }
   });
 
-  const modeFilter = teacher ? { teacher: teacher._id } : {};
-  const modes = await ClassEvalMode.find(modeFilter).lean();
-  const modeByClass = new Map(modes.map((m) => [`${m.teacher}:${m.course}`, m.mode]));
-
   const classes = [];
   for (const item of classMap.values()) {
-    const owner = teacher ? teacher._id : item.teacherId;
     classes.push({
       courseId: item.courseId,
       courseTitle: item.courseTitle,
-      mode: modeByClass.get(`${owner}:${item.courseId}`) || 'rating',
       students: teacher ? await classStudents(teacher._id, item.courseId) : [],
     });
   }
@@ -118,29 +112,7 @@ const listQuizzes = asyncHandler(async (req, res) => {
   });
 });
 
-// @desc    Teacher picks rating or quiz for one class. Only the chosen one counts in the score.
-// @route   PUT /api/quizzes/mode
-// @access  Private/Teacher
-const setMode = asyncHandler(async (req, res) => {
-  const teacher = await myTeacher(req.user);
-  const { courseId, mode } = req.body;
-  if (!teacher || !mongoose.isValidObjectId(courseId) || !['rating', 'quiz'].includes(mode)) {
-    res.status(400);
-    throw new Error('Choose rating or quiz for one of your classes');
-  }
-  if (!(await teachesCourse(teacher._id, courseId))) {
-    res.status(403);
-    throw new Error('You can only set this for a class you teach');
-  }
-  const saved = await ClassEvalMode.findOneAndUpdate(
-    { teacher: teacher._id, course: courseId },
-    { teacher: teacher._id, course: courseId, mode },
-    { upsert: true, new: true, setDefaultsOnInsert: true }
-  );
-  res.json({ success: true, data: { courseId: saved.course, mode: saved.mode } });
-});
-
-// @desc    Add a quiz picture and its total marks for one class
+// @desc    Add a quiz picture for one class (marked out of 10)
 // @route   POST /api/quizzes
 // @access  Private/Teacher
 const createQuiz = asyncHandler(async (req, res) => {
@@ -158,12 +130,11 @@ const createQuiz = asyncHandler(async (req, res) => {
     throw new Error('Add a picture of the quiz');
   }
   const title = String(req.body.title || '').trim();
-  const totalMarks = Number(req.body.totalMarks);
   const { courseId } = req.body;
-  if (!title || title.length > 120 || !mongoose.isValidObjectId(courseId) || !Number.isFinite(totalMarks) || totalMarks < 1) {
+  if (!title || title.length > 120 || !mongoose.isValidObjectId(courseId)) {
     cleanup();
     res.status(400);
-    throw new Error('A class, a title, a picture and total marks are required');
+    throw new Error('A class, a title and a picture are required');
   }
   const course = await Course.findById(courseId).select('_id');
   if (!course || !(await teachesCourse(teacher._id, courseId))) {
@@ -178,7 +149,7 @@ const createQuiz = asyncHandler(async (req, res) => {
       course: courseId,
       title,
       imageUrl: `/uploads/${req.file.filename}`,
-      totalMarks: Math.round(totalMarks),
+      totalMarks: QUIZ_TOTAL_MARKS,
     });
   } catch (err) {
     cleanup();
@@ -240,4 +211,4 @@ const deleteQuiz = asyncHandler(async (req, res) => {
   res.json({ success: true });
 });
 
-module.exports = { listQuizzes, setMode, createQuiz, saveMarks, deleteQuiz };
+module.exports = { listQuizzes, createQuiz, saveMarks, deleteQuiz };

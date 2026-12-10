@@ -4,6 +4,8 @@ const rating = { type: Number, required: true, min: 1, max: 5 };
 
 // A teacher's evaluation of one student in one class (enrollment). A student can be evaluated more than
 // once in the same class (e.g. every month); the latest one counts towards the performance score.
+// "Assignments / quizzes" is either a 1-5 rating, or (assignmentsSource 'quiz') taken from the student's
+// quiz marks in that class, which keeps following the marks as the teacher adds them.
 const studentEvaluationSchema = new mongoose.Schema(
   {
     enrollment: { type: mongoose.Schema.Types.ObjectId, ref: 'Enrollment', required: true },
@@ -13,9 +15,17 @@ const studentEvaluationSchema = new mongoose.Schema(
     ratings: {
       skills: rating,
       participation: rating,
-      assignments: rating,
+      assignments: {
+        type: Number,
+        min: 1,
+        max: 5,
+        required() {
+          return this.assignmentsSource !== 'quiz';
+        },
+      },
       behaviour: rating,
     },
+    assignmentsSource: { type: String, enum: ['rating', 'quiz'], default: 'rating' },
     comment: { type: String, trim: true, maxlength: 500, default: '' },
   },
   { timestamps: true }

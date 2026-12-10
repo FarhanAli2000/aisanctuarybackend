@@ -6,7 +6,6 @@ const Enrollment = require('../models/Enrollment');
 const StudentEvaluation = require('../models/StudentEvaluation');
 const StudentPlacement = require('../models/StudentPlacement');
 const PerformanceSetting = require('../models/PerformanceSetting');
-const ClassEvalMode = require('../models/ClassEvalMode');
 const Quiz = require('../models/Quiz');
 const QuizResult = require('../models/QuizResult');
 const { attendanceTotalsByEnrollment } = require('../utils/attendanceStats');
@@ -71,12 +70,10 @@ const buildRows = async (studentIds, { teacher = null, withHistory = false } = {
   const teacherId = teacher ? String(teacher._id) : null;
 
   const courseIds = [...new Set(enrollments.map((en) => String(en.course?._id || en.course)).filter(Boolean))];
-  const [evalModes, quizzes, quizResults] = await Promise.all([
-    ClassEvalMode.find({ course: { $in: courseIds } }).lean(),
+  const [quizzes, quizResults] = await Promise.all([
     Quiz.find({ course: { $in: courseIds } }).lean(),
     QuizResult.find({ student: { $in: studentIds } }).lean(),
   ]);
-  const modeByClass = new Map(evalModes.map((m) => [`${m.teacher}:${m.course}`, m.mode]));
   const quizzesByClass = new Map();
   quizzes.forEach((quiz) => {
     const key = `${quiz.teacher}:${quiz.course}`;
@@ -85,16 +82,36 @@ const buildRows = async (studentIds, { teacher = null, withHistory = false } = {
   });
   const markByQuizStudent = new Map(quizResults.map((row) => [`${row.quiz}:${row.student}`, row.marks]));
 
-  const evalView = (ev, courseTitle) => ({
-    id: ev._id,
-    enrollmentId: ev.enrollment,
-    courseTitle,
-    teacherName: ev.teacher?.user?.name || '',
-    ratings: ev.ratings,
-    average: round1(evaluationAverage(ev.ratings)),
-    comment: ev.comment || '',
-    createdAt: ev.createdAt,
-  });
+  // A student's quizzes in one class. Only quizzes the teacher has marked count; out of 10, and the same on 1-5.
+  const quizSummary = (en, sid) => {
+    const list = quizzesByClass.get(`${en.teacher?._id || en.teacher}:${en.course?._id || en.course}`) || [];
+    const marked = list
+      .map((quiz) => ({ quiz, mark: markByQuizStudent.get(`${quiz._id}:${sid}`) }))
+      .filter((row) => row.mark != null && row.quiz.totalMarks > 0);
+    if (!marked.length) return { quizzes: list.length, marked: 0, outOf10: null, outOf5: null };
+    const share = marked.reduce((sum, row) => sum + Math.min(1, row.mark / row.quiz.totalMarks), 0) / marked.length;
+    return { quizzes: list.length, marked: marked.length, outOf10: round1(share * 10), outOf5: share * 5 };
+  };
+
+  // The ratings an evaluation actually stands for: "assignments / quizzes" from quiz marks when chosen.
+  // With no marked quiz yet it is left out, so the other three ratings make the average.
+  const effectiveRatings = (ev, quiz) =>
+    ev.assignmentsSource === 'quiz' ? { ...ev.ratings, assignments: quiz.outOf5 ?? undefined } : ev.ratings;
+
+  const evalView = (ev, courseTitle, quiz) => {
+    const ratings = effectiveRatings(ev, quiz);
+    return {
+      id: ev._id,
+      enrollmentId: ev.enrollment,
+      courseTitle,
+      teacherName: ev.teacher?.user?.name || '',
+      ratings: { ...ratings, assignments: ratings.assignments == null ? null : round1(ratings.assignments) },
+      assignmentsSource: ev.assignmentsSource || 'rating',
+      average: round1(evaluationAverage(ratings)),
+      comment: ev.comment || '',
+      createdAt: ev.createdAt,
+    };
+  };
 
   return students.map((s) => {
     const sid = String(s._id);
@@ -107,21 +124,21 @@ const buildRows = async (studentIds, { teacher = null, withHistory = false } = {
       const evs = evalsByEnrollment.get(String(en._id)) || [];
       const latest = evs[0] || null;
       const isMine = teacherId ? String(en.teacher?._id || en.teacher) === teacherId : false;
-      if (withHistory && (!teacherId || isMine)) evs.forEach((ev) => history.push(evalView(ev, en.course?.title || '')));
+      const quiz = quizSummary(en, sid);
+      if (withHistory && (!teacherId || isMine)) evs.forEach((ev) => history.push(evalView(ev, en.course?.title || '', quiz)));
       return {
         id: en._id,
         courseId: en.course?._id,
         courseTitle: en.course?.title || '',
-        teacherProfileId: en.teacher?._id || en.teacher,
-        evalMode: modeByClass.get(`${en.teacher?._id || en.teacher}:${en.course?._id || en.course}`) || 'rating',
         status: en.status,
         teacherName: en.teacher?.user?.name || '',
         attendancePercent: t && t.total > 0 ? round1((t.present / t.total) * 100) : null,
         sessions: t ? t.total : 0,
         present: t ? t.present : 0,
-        evalAverage: latest ? round1(evaluationAverage(latest.ratings)) : null,
+        quiz: { quizzes: quiz.quizzes, marked: quiz.marked, outOf10: quiz.outOf10, outOf5: quiz.outOf5 == null ? null : round1(quiz.outOf5) },
+        evalAverage: latest ? round1(evaluationAverage(effectiveRatings(latest, quiz))) : null,
         lastRatedAt: latest ? latest.createdAt : null,
-        latestEvaluation: latest && (!teacherId || isMine) ? evalView(latest, en.course?.title || '') : null,
+        latestEvaluation: latest && (!teacherId || isMine) ? evalView(latest, en.course?.title || '', quiz) : null,
         evaluated: Boolean(latest),
         canEvaluate: Boolean(teacherId) && isMine && en.status !== 'dropped',
       };
@@ -133,26 +150,10 @@ const buildRows = async (studentIds, { teacher = null, withHistory = false } = {
     const studying = scoped.some((e) => e.status === 'active');
     const scopedSessions = scoped.reduce((sum, e) => sum + (e.sessions || 0), 0);
     const scopedPresent = scoped.reduce((sum, e) => sum + (e.present || 0), 0);
-    // Rating classes use the 1-5 score. Quiz classes use marks / total. A class uses only the one the teacher chose.
-    const evalPercents = [];
-    scoped.forEach((e) => {
-      const key = `${e.teacherProfileId}:${e.courseId}`;
-      if (e.evalMode === 'quiz') {
-        const list = quizzesByClass.get(key) || [];
-        if (!list.length) return;
-        const avg = list.reduce((sum, quiz) => {
-          const mark = markByQuizStudent.get(`${quiz._id}:${sid}`);
-          return sum + (mark == null || !quiz.totalMarks ? 0 : Math.min(100, (mark / quiz.totalMarks) * 100));
-        }, 0) / list.length;
-        evalPercents.push(avg);
-      } else if (e.evalAverage != null) {
-        evalPercents.push((e.evalAverage / 5) * 100);
-      }
-    });
-    const evaluationPercent = evalPercents.length ? evalPercents.reduce((a, b) => a + b, 0) / evalPercents.length : null;
-    const evaluationAvg = evaluationPercent == null ? null : (evaluationPercent / 100) * 5;
-    const quizClasses = scoped.filter((e) => e.evalMode === 'quiz').length;
-    const evaluationKind = quizClasses === 0 ? 'rating' : quizClasses === scoped.length ? 'quiz' : 'mixed';
+    const ratedScoped = scoped.filter((e) => e.evalAverage != null);
+    const evaluationAvg = ratedScoped.length
+      ? ratedScoped.reduce((sum, e) => sum + e.evalAverage, 0) / ratedScoped.length
+      : null;
 
     const result = overallScore({
       attendance: { present: scopedPresent, total: scopedSessions },
@@ -174,8 +175,6 @@ const buildRows = async (studentIds, { teacher = null, withHistory = false } = {
       },
       attendance: { percent: scopedSessions > 0 ? round1((scopedPresent / scopedSessions) * 100) : null, sessions: scopedSessions },
       evaluationAverage: evaluationAvg == null ? null : round1(evaluationAvg),
-      evaluationPercent: evaluationPercent == null ? null : round1(evaluationPercent),
-      evaluationKind,
       includesJob: !studying && scoped.some((e) => e.status === 'completed'),
       placement: placement
         ? {
@@ -252,8 +251,7 @@ const getActivePerformance = asyncHandler(async (req, res) => {
     const enrollmentsOut = current.map((e) => {
       const last = e.lastRatedAt ? new Date(e.lastRatedAt).getTime() : null;
       const daysSince = last == null ? null : Math.floor((now - last) / DAY_MS);
-      const ratingDue = e.evalMode !== 'quiz' && (last == null || daysSince >= RATING_REMINDER_DAYS);
-      return { ...e, daysSinceRating: daysSince, ratingDue };
+      return { ...e, daysSinceRating: daysSince, ratingDue: last == null || daysSince >= RATING_REMINDER_DAYS };
     });
     const due = enrollmentsOut.filter((e) => e.ratingDue && (!teacher || e.canEvaluate)).length;
     const lastRated = enrollmentsOut.filter((e) => e.daysSinceRating != null).map((e) => e.daysSinceRating);
@@ -263,10 +261,8 @@ const getActivePerformance = asyncHandler(async (req, res) => {
       email: row.email,
       attendance: row.attendance,
       evaluationAverage: row.evaluationAverage,
-      evaluationPercent: row.evaluationPercent,
-      evaluationKind: row.evaluationKind,
       includesJob: false,
-      unrated: current.filter((e) => e.evalMode !== 'quiz' && e.evalAverage == null).length,
+      unrated: current.filter((e) => e.evalAverage == null).length,
       due,
       daysSinceRating: lastRated.length ? Math.min(...lastRated) : null,
       score: row.score,
@@ -325,9 +321,10 @@ const getStudentPerformance = asyncHandler(async (req, res) => {
   res.json({ success: true, data: row });
 });
 
-const parseRatings = (input = {}) => {
+const parseRatings = (input = {}, assignmentsSource = 'rating') => {
   const out = {};
   for (const key of RATING_KEYS) {
+    if (key === 'assignments' && assignmentsSource === 'quiz') continue;
     const n = Number(input[key]);
     if (!Number.isInteger(n) || n < 1 || n > 5) return null;
     out[key] = n;
@@ -340,12 +337,13 @@ const parseRatings = (input = {}) => {
 // @access  Private/Teacher
 const createEvaluation = asyncHandler(async (req, res) => {
   const { enrollment: enrollmentId, ratings, comment } = req.body;
+  const assignmentsSource = req.body.assignmentsSource === 'quiz' ? 'quiz' : 'rating';
 
   if (!enrollmentId || !mongoose.isValidObjectId(enrollmentId)) {
     res.status(400);
     throw new Error('Select the class to evaluate');
   }
-  const parsed = parseRatings(ratings);
+  const parsed = parseRatings(ratings, assignmentsSource);
   if (!parsed) {
     res.status(400);
     throw new Error('Give every rating a value from 1 to 5');
@@ -372,6 +370,7 @@ const createEvaluation = asyncHandler(async (req, res) => {
     course: enrollment.course,
     teacher: teacher._id,
     ratings: parsed,
+    assignmentsSource,
     comment: comment ? String(comment).trim() : '',
   });
 
