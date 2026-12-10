@@ -20,6 +20,7 @@ const communicationRoutes = require('./routes/communicationRoutes');
 const aiNewsRoutes = require('./routes/aiNewsRoutes');
 const performanceRoutes = require('./routes/performanceRoutes');
 const tripRoutes = require('./routes/tripRoutes');
+const quizRoutes = require('./routes/quizRoutes');
 const { startAiNewsScheduler } = require('./utils/aiNewsDigest');
 
 connectDB();
@@ -72,6 +73,7 @@ app.use('/api/communication-logs', communicationRoutes);
 app.use('/api/ai-news', aiNewsRoutes);
 app.use('/api/performance', performanceRoutes);
 app.use('/api/trips', tripRoutes);
+app.use('/api/quizzes', quizRoutes);
 
 app.use(notFound);
 app.use(errorHandler);

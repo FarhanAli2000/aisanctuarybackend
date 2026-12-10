@@ -6,6 +6,9 @@ const Enrollment = require('../models/Enrollment');
 const StudentEvaluation = require('../models/StudentEvaluation');
 const StudentPlacement = require('../models/StudentPlacement');
 const PerformanceSetting = require('../models/PerformanceSetting');
+const ClassEvalMode = require('../models/ClassEvalMode');
+const Quiz = require('../models/Quiz');
+const QuizResult = require('../models/QuizResult');
 const { attendanceTotalsByEnrollment } = require('../utils/attendanceStats');
 const {
   DEFAULT_WEIGHTS,
@@ -67,6 +70,21 @@ const buildRows = async (studentIds, { teacher = null, withHistory = false } = {
   const placementByStudent = new Map(placements.map((p) => [String(p.student), p]));
   const teacherId = teacher ? String(teacher._id) : null;
 
+  const courseIds = [...new Set(enrollments.map((en) => String(en.course?._id || en.course)).filter(Boolean))];
+  const [evalModes, quizzes, quizResults] = await Promise.all([
+    ClassEvalMode.find({ course: { $in: courseIds } }).lean(),
+    Quiz.find({ course: { $in: courseIds } }).lean(),
+    QuizResult.find({ student: { $in: studentIds } }).lean(),
+  ]);
+  const modeByClass = new Map(evalModes.map((m) => [`${m.teacher}:${m.course}`, m.mode]));
+  const quizzesByClass = new Map();
+  quizzes.forEach((quiz) => {
+    const key = `${quiz.teacher}:${quiz.course}`;
+    if (!quizzesByClass.has(key)) quizzesByClass.set(key, []);
+    quizzesByClass.get(key).push(quiz);
+  });
+  const markByQuizStudent = new Map(quizResults.map((row) => [`${row.quiz}:${row.student}`, row.marks]));
+
   const evalView = (ev, courseTitle) => ({
     id: ev._id,
     enrollmentId: ev.enrollment,
@@ -94,6 +112,8 @@ const buildRows = async (studentIds, { teacher = null, withHistory = false } = {
         id: en._id,
         courseId: en.course?._id,
         courseTitle: en.course?.title || '',
+        teacherProfileId: en.teacher?._id || en.teacher,
+        evalMode: modeByClass.get(`${en.teacher?._id || en.teacher}:${en.course?._id || en.course}`) || 'rating',
         status: en.status,
         teacherName: en.teacher?.user?.name || '',
         attendancePercent: t && t.total > 0 ? round1((t.present / t.total) * 100) : null,
@@ -113,10 +133,26 @@ const buildRows = async (studentIds, { teacher = null, withHistory = false } = {
     const studying = scoped.some((e) => e.status === 'active');
     const scopedSessions = scoped.reduce((sum, e) => sum + (e.sessions || 0), 0);
     const scopedPresent = scoped.reduce((sum, e) => sum + (e.present || 0), 0);
-    const ratedScoped = scoped.filter((e) => e.evalAverage != null);
-    const evaluationAvg = ratedScoped.length
-      ? ratedScoped.reduce((sum, e) => sum + e.evalAverage, 0) / ratedScoped.length
-      : null;
+    // Rating classes use the 1-5 score. Quiz classes use marks / total. A class uses only the one the teacher chose.
+    const evalPercents = [];
+    scoped.forEach((e) => {
+      const key = `${e.teacherProfileId}:${e.courseId}`;
+      if (e.evalMode === 'quiz') {
+        const list = quizzesByClass.get(key) || [];
+        if (!list.length) return;
+        const avg = list.reduce((sum, quiz) => {
+          const mark = markByQuizStudent.get(`${quiz._id}:${sid}`);
+          return sum + (mark == null || !quiz.totalMarks ? 0 : Math.min(100, (mark / quiz.totalMarks) * 100));
+        }, 0) / list.length;
+        evalPercents.push(avg);
+      } else if (e.evalAverage != null) {
+        evalPercents.push((e.evalAverage / 5) * 100);
+      }
+    });
+    const evaluationPercent = evalPercents.length ? evalPercents.reduce((a, b) => a + b, 0) / evalPercents.length : null;
+    const evaluationAvg = evaluationPercent == null ? null : (evaluationPercent / 100) * 5;
+    const quizClasses = scoped.filter((e) => e.evalMode === 'quiz').length;
+    const evaluationKind = quizClasses === 0 ? 'rating' : quizClasses === scoped.length ? 'quiz' : 'mixed';
 
     const result = overallScore({
       attendance: { present: scopedPresent, total: scopedSessions },
@@ -138,6 +174,8 @@ const buildRows = async (studentIds, { teacher = null, withHistory = false } = {
       },
       attendance: { percent: scopedSessions > 0 ? round1((scopedPresent / scopedSessions) * 100) : null, sessions: scopedSessions },
       evaluationAverage: evaluationAvg == null ? null : round1(evaluationAvg),
+      evaluationPercent: evaluationPercent == null ? null : round1(evaluationPercent),
+      evaluationKind,
       includesJob: !studying && scoped.some((e) => e.status === 'completed'),
       placement: placement
         ? {
@@ -214,7 +252,8 @@ const getActivePerformance = asyncHandler(async (req, res) => {
     const enrollmentsOut = current.map((e) => {
       const last = e.lastRatedAt ? new Date(e.lastRatedAt).getTime() : null;
       const daysSince = last == null ? null : Math.floor((now - last) / DAY_MS);
-      return { ...e, daysSinceRating: daysSince, ratingDue: last == null || daysSince >= RATING_REMINDER_DAYS };
+      const ratingDue = e.evalMode !== 'quiz' && (last == null || daysSince >= RATING_REMINDER_DAYS);
+      return { ...e, daysSinceRating: daysSince, ratingDue };
     });
     const due = enrollmentsOut.filter((e) => e.ratingDue && (!teacher || e.canEvaluate)).length;
     const lastRated = enrollmentsOut.filter((e) => e.daysSinceRating != null).map((e) => e.daysSinceRating);
@@ -224,8 +263,10 @@ const getActivePerformance = asyncHandler(async (req, res) => {
       email: row.email,
       attendance: row.attendance,
       evaluationAverage: row.evaluationAverage,
+      evaluationPercent: row.evaluationPercent,
+      evaluationKind: row.evaluationKind,
       includesJob: false,
-      unrated: current.filter((e) => e.evalAverage == null).length,
+      unrated: current.filter((e) => e.evalMode !== 'quiz' && e.evalAverage == null).length,
       due,
       daysSinceRating: lastRated.length ? Math.min(...lastRated) : null,
       score: row.score,

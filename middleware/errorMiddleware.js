@@ -28,7 +28,7 @@ const errorHandler = (err, req, res, next) => {
   if (err.name === 'MulterError' || err.message?.includes('Only image files')) {
     statusCode = 400;
     if (err.code === 'LIMIT_FILE_SIZE') {
-      message = 'Each ID card photo must be 5MB or smaller';
+      message = 'The image must be 5MB or smaller';
     }
   }
 
