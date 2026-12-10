@@ -88,15 +88,19 @@ const buildRows = async (studentIds, { teacher = null, withHistory = false } = {
     const marked = list
       .map((quiz) => ({ quiz, mark: markByQuizStudent.get(`${quiz._id}:${sid}`) }))
       .filter((row) => row.mark != null && row.quiz.totalMarks > 0);
-    if (!marked.length) return { quizzes: list.length, marked: 0, outOf10: null, outOf5: null };
-    const share = marked.reduce((sum, row) => sum + Math.min(1, row.mark / row.quiz.totalMarks), 0) / marked.length;
-    return { quizzes: list.length, marked: marked.length, outOf10: round1(share * 10), outOf5: share * 5 };
+    if (!marked.length) return { quizzes: list.length, marked: 0, outOf10: null, outOf5: null, markSum: 0 };
+    const markSum = marked.reduce((sum, row) => sum + Math.min(1, row.mark / row.quiz.totalMarks), 0);
+    const share = markSum / marked.length;
+    return { quizzes: list.length, marked: marked.length, outOf10: round1(share * 10), outOf5: share * 5, markSum };
   };
 
-  // The ratings an evaluation actually stands for: "assignments / quizzes" from quiz marks when chosen.
-  // With no marked quiz yet it is left out, so the other three ratings make the average.
-  const effectiveRatings = (ev, quiz) =>
-    ev.assignmentsSource === 'quiz' ? { ...ev.ratings, assignments: quiz.outOf5 ?? undefined } : ev.ratings;
+  // The ratings an evaluation stands for. Quiz marks now count as their own part of the score, so an
+  // older evaluation that took "assignments / quizzes" from quiz marks uses only its other three ratings.
+  const effectiveRatings = (ev) => {
+    if (ev.assignmentsSource !== 'quiz') return ev.ratings;
+    const { assignments, ...rest } = ev.ratings || {};
+    return rest;
+  };
 
   const evalView = (ev, courseTitle, quiz) => {
     const ratings = effectiveRatings(ev, quiz);
@@ -135,8 +139,14 @@ const buildRows = async (studentIds, { teacher = null, withHistory = false } = {
         attendancePercent: t && t.total > 0 ? round1((t.present / t.total) * 100) : null,
         sessions: t ? t.total : 0,
         present: t ? t.present : 0,
-        quiz: { quizzes: quiz.quizzes, marked: quiz.marked, outOf10: quiz.outOf10, outOf5: quiz.outOf5 == null ? null : round1(quiz.outOf5) },
-        evalAverage: latest ? round1(evaluationAverage(effectiveRatings(latest, quiz))) : null,
+        quiz: {
+          quizzes: quiz.quizzes,
+          marked: quiz.marked,
+          outOf10: quiz.outOf10,
+          outOf5: quiz.outOf5 == null ? null : round1(quiz.outOf5),
+          markSum: quiz.markSum,
+        },
+        evalAverage: latest ? round1(evaluationAverage(effectiveRatings(latest))) : null,
         lastRatedAt: latest ? latest.createdAt : null,
         latestEvaluation: latest && (!teacherId || isMine) ? evalView(latest, en.course?.title || '', quiz) : null,
         evaluated: Boolean(latest),
@@ -154,11 +164,16 @@ const buildRows = async (studentIds, { teacher = null, withHistory = false } = {
     const evaluationAvg = ratedScoped.length
       ? ratedScoped.reduce((sum, e) => sum + e.evalAverage, 0) / ratedScoped.length
       : null;
+    // Quiz part: every marked quiz across these classes counts the same.
+    const quizMarked = scoped.reduce((sum, e) => sum + (e.quiz?.marked || 0), 0);
+    const quizMarkSum = scoped.reduce((sum, e) => sum + (e.quiz?.markSum || 0), 0);
+    const quizPercent = quizMarked > 0 ? (quizMarkSum / quizMarked) * 100 : null;
 
     const result = overallScore({
       attendance: { present: scopedPresent, total: scopedSessions },
       enrollments: scoped,
       evaluationAvg,
+      quizPercent,
       placementStatus: placement?.status || 'not_yet',
       studying,
     });
@@ -175,6 +190,7 @@ const buildRows = async (studentIds, { teacher = null, withHistory = false } = {
       },
       attendance: { percent: scopedSessions > 0 ? round1((scopedPresent / scopedSessions) * 100) : null, sessions: scopedSessions },
       evaluationAverage: evaluationAvg == null ? null : round1(evaluationAvg),
+      quiz: { percent: quizPercent == null ? null : round1(quizPercent), marked: quizMarked },
       includesJob: !studying && scoped.some((e) => e.status === 'completed'),
       placement: placement
         ? {
@@ -237,7 +253,7 @@ const activeStudentIds = async (user) => {
   return { teacher: null, ids: all };
 };
 
-// @desc    Performance of ACTIVE students. Score is courses 20% + attendance 40% + teacher evaluation 40%.
+// @desc    Performance of ACTIVE students. Score is attendance 40% + quiz marks 35% + teacher's star 25%.
 //          Job is not part of this score. A teacher is reminded only about their own classes.
 // @route   GET /api/performance/active
 // @access  Private/Admin, Founder, Teacher
@@ -261,6 +277,7 @@ const getActivePerformance = asyncHandler(async (req, res) => {
       email: row.email,
       attendance: row.attendance,
       evaluationAverage: row.evaluationAverage,
+      quiz: row.quiz,
       includesJob: false,
       unrated: current.filter((e) => e.evalAverage == null).length,
       due,
@@ -281,8 +298,8 @@ const getActivePerformance = asyncHandler(async (req, res) => {
 });
 
 // @desc    The logged-in student's own performance (score and attendance, no ratings or comments).
-//          Still studying: courses 20%, attendance 40%, teacher evaluation 40%.
-//          Finished every class: those parts plus job at 20%.
+//          Still studying: attendance 40%, quiz marks 35%, teacher's star 25%.
+//          Finished every class: attendance 30%, quiz 25%, star 25%, job 20%.
 // @route   GET /api/performance/me
 // @access  Private/Student
 const getMyPerformance = asyncHandler(async (req, res) => {
@@ -299,6 +316,7 @@ const getMyPerformance = asyncHandler(async (req, res) => {
       band: row.band,
       overall: Boolean(row.includesJob),
       attendance: row.attendance,
+      quiz: row.quiz,
     },
   });
 });
@@ -337,16 +355,24 @@ const parseRatings = (input = {}, assignmentsSource = 'rating') => {
 // @access  Private/Teacher
 const createEvaluation = asyncHandler(async (req, res) => {
   const { enrollment: enrollmentId, ratings, comment } = req.body;
-  const assignmentsSource = req.body.assignmentsSource === 'quiz' ? 'quiz' : 'rating';
+  // New form: one star (1-5). The older four-rating form is still accepted.
+  const hasStar = req.body.star !== undefined && req.body.star !== null && req.body.star !== '';
+  const assignmentsSource = !hasStar && req.body.assignmentsSource === 'quiz' ? 'quiz' : 'rating';
 
   if (!enrollmentId || !mongoose.isValidObjectId(enrollmentId)) {
     res.status(400);
     throw new Error('Select the class to evaluate');
   }
-  const parsed = parseRatings(ratings, assignmentsSource);
+  let parsed;
+  if (hasStar) {
+    const star = Number(req.body.star);
+    parsed = Number.isInteger(star) && star >= 1 && star <= 5 ? { overall: star } : null;
+  } else {
+    parsed = parseRatings(ratings, assignmentsSource);
+  }
   if (!parsed) {
     res.status(400);
-    throw new Error('Give every rating a value from 1 to 5');
+    throw new Error(hasStar ? 'Give a star rating from 1 to 5' : 'Give every rating a value from 1 to 5');
   }
   if (comment && String(comment).length > 500) {
     res.status(400);
