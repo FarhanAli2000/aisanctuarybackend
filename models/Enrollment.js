@@ -43,6 +43,10 @@ const enrollmentSchema = new mongoose.Schema(
     completedAt: {
       type: Date,
     },
+    // Day the student left the class (status set to 'dropped')
+    droppedAt: {
+      type: Date,
+    },
     // 0 = no fee for this enrollment; admin decides the monthly amount
     monthlyFeeAmount: {
       type: Number,

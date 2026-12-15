@@ -140,10 +140,21 @@ const updateEnrollment = asyncHandler(async (req, res) => {
     }
   }
 
-  if (status) {
-    enrollment.status = status;
-    if (status === 'completed') enrollment.completedAt = new Date();
+  // Dates are set only when the status really changes, so editing fee or weeks later
+  // keeps the original end date. Back to active clears the old end dates.
+  if (status && status !== enrollment.status) {
+    if (status === 'completed') {
+      enrollment.completedAt = new Date();
+      enrollment.droppedAt = undefined;
+    } else if (status === 'dropped') {
+      enrollment.droppedAt = new Date();
+      enrollment.completedAt = undefined;
+    } else if (status === 'active') {
+      enrollment.completedAt = undefined;
+      enrollment.droppedAt = undefined;
+    }
   }
+  if (status) enrollment.status = status;
 
   await enrollment.save();
 

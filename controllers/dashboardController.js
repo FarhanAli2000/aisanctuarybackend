@@ -465,7 +465,7 @@ const getEnrollmentTrend = asyncHandler(async (req, res) => {
 // @route   GET /api/dashboard/students-by-course?range=7d|30d|90d|6m|12m|ytd|custom&from=&to=
 // @access  Private/Admin,Founder
 // A student counts if they joined on/before the period's last day and had not already left before its first day.
-// Active enrollments never left. Completed/dropped ones left on completedAt (or the last update when no date is saved).
+// Active enrollments never left. Completed/dropped ones left on completedAt/droppedAt (or the last update when no date is saved).
 const getStudentsByCoursePeriod = asyncHandler(async (req, res) => {
   const range = RANGE_KEYS.includes(req.query.range) ? req.query.range : '30d';
   const period = resolveTrendPeriod(range, req.query.from, req.query.to);
@@ -478,13 +478,14 @@ const getStudentsByCoursePeriod = asyncHandler(async (req, res) => {
   const [courses, enrollments] = await Promise.all([
     Course.find({}).select('title').lean(),
     Enrollment.find({ enrolledAt: { $lte: dayToInstant(end + DAY_MS - 1) } })
-      .select('course student status enrolledAt completedAt updatedAt')
+      .select('course student status enrolledAt completedAt droppedAt updatedAt')
       .lean(),
   ]);
   const seen = new Map();
   enrollments.forEach((e) => {
     if (e.status !== 'active') {
-      const left = pktDayOf(e.completedAt || e.updatedAt || e.enrolledAt);
+      const endDate = e.status === 'dropped' ? e.droppedAt : e.completedAt;
+      const left = pktDayOf(endDate || e.updatedAt || e.enrolledAt);
       if (left < start) return;
     }
     const key = String(e.course);
