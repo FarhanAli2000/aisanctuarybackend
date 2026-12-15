@@ -1,6 +1,6 @@
 const mongoose = require('mongoose');
 
-const HEARD_FROM = ['referral', 'social_media', 'brochure_banner'];
+const HEARD_FROM = ['referral', 'social_media', 'brochure_banner', 'walk_in'];
 
 const studentProfileSchema = new mongoose.Schema(
   {
