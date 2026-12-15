@@ -109,10 +109,14 @@ const createEnrollmentRequest = asyncHandler(async (req, res) => {
     throw new Error('Only students can submit enrollment requests');
   }
 
-  const { course } = req.body;
+  const { course, heardFrom } = req.body;
   if (!course) {
     res.status(400);
     throw new Error('Course is required');
+  }
+  if (heardFrom && !StudentProfile.HEARD_FROM.includes(heardFrom)) {
+    res.status(400);
+    throw new Error('Please choose how you heard about us');
   }
 
   let profile;
@@ -121,6 +125,13 @@ const createEnrollmentRequest = asyncHandler(async (req, res) => {
   } catch (err) {
     res.status(err.statusCode || 400);
     throw err;
+  }
+
+  // Saved once, the first time the student answers it
+  // (only this field is written, so an old incomplete profile can't block the request)
+  if (heardFrom && !profile.heardFrom) {
+    await StudentProfile.updateOne({ _id: profile._id, heardFrom: { $in: [null, ''] } }, { $set: { heardFrom } });
+    profile.heardFrom = heardFrom;
   }
 
   const courseDoc = await Course.findById(course);

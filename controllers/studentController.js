@@ -42,12 +42,19 @@ const registerStudent = asyncHandler(async (req, res) => {
     identityDocType,
     guardianName,
     guardianContact,
+    heardFrom,
   } = req.body;
 
   if (!name || !email || !phone || !password || !address) {
     cleanupIdCardFiles(req);
     res.status(400);
     throw new Error('Name, email, phone, password, and address are required');
+  }
+
+  if (heardFrom && !StudentProfile.HEARD_FROM.includes(heardFrom)) {
+    cleanupIdCardFiles(req);
+    res.status(400);
+    throw new Error('Please choose how the student heard about us');
   }
 
   const hasIdUpload =
@@ -96,6 +103,7 @@ const registerStudent = asyncHandler(async (req, res) => {
     address,
     enrollmentStatus: 'pending',
   };
+  if (heardFrom) profileFields.heardFrom = heardFrom;
 
   if (idUrls) {
     profileFields.identityDocType = identityDocType;
@@ -179,6 +187,7 @@ const getStudents = asyncHandler(async (req, res) => {
     enrollmentStatus: 1,
     isPaused: 1,
     pausedAt: 1,
+    heardFrom: 1,
     createdAt: 1,
     updatedAt: 1,
     user: {
@@ -261,7 +270,13 @@ const updateStudent = asyncHandler(async (req, res) => {
     guardianName,
     guardianContact,
     enrollmentStatus,
+    heardFrom,
   } = req.body;
+
+  if (heardFrom && !StudentProfile.HEARD_FROM.includes(heardFrom)) {
+    res.status(400);
+    throw new Error('Please choose how the student heard about us');
+  }
 
   const user = await User.findById(student.user);
   if (!user) {
@@ -290,6 +305,7 @@ const updateStudent = asyncHandler(async (req, res) => {
   if (guardianName !== undefined) student.guardianName = guardianName;
   if (guardianContact !== undefined) student.guardianContact = guardianContact;
   if (enrollmentStatus) student.enrollmentStatus = enrollmentStatus;
+  if (heardFrom) student.heardFrom = heardFrom;
 
   const nextDocType = student.identityDocType;
   if (nextDocType === 'B-Form') {

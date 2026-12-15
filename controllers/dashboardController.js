@@ -242,6 +242,11 @@ const getDashboardSummary = asyncHandler(async (req, res) => {
 
   const lastSix = (series, key = 'total') => series.slice(-6).map((p) => p[key]);
 
+  // How students heard about us; students added before this question count as not set
+  const sourceCounts = await StudentProfile.aggregate([{ $group: { _id: '$heardFrom', count: { $sum: 1 } } }]);
+  const sourceCount = (key) => sourceCounts.filter((r) => (r._id || null) === key).reduce((n, r) => n + r.count, 0);
+  const studentsBySource = [...StudentProfile.HEARD_FROM, null].map((key) => ({ source: key || 'not_set', count: sourceCount(key) }));
+
   res.json({
     success: true,
     data: {
@@ -272,6 +277,7 @@ const getDashboardSummary = asyncHandler(async (req, res) => {
         alerts: lowAttendance.slice(0, 8),
       },
       studentsByCourse: studentsByCourseAgg,
+      studentsBySource,
       recentRegistrations: recentRegistrations.map((s) => ({
         _id: s._id,
         name: s.user?.name || 'Unknown',

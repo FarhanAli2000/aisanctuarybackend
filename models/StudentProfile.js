@@ -1,5 +1,7 @@
 const mongoose = require('mongoose');
 
+const HEARD_FROM = ['referral', 'social_media', 'brochure_banner'];
+
 const studentProfileSchema = new mongoose.Schema(
   {
     user: {
@@ -60,6 +62,11 @@ const studentProfileSchema = new mongoose.Schema(
     pausedAt: {
       type: Date,
     },
+    // How the student heard about AI Sanctuary (empty for students added before this field)
+    heardFrom: {
+      type: String,
+      enum: HEARD_FROM,
+    },
   },
   { timestamps: true }
 );
@@ -76,3 +83,4 @@ studentProfileSchema.methods.toPublicJSON = function () {
 };
 
 module.exports = mongoose.model('StudentProfile', studentProfileSchema);
+module.exports.HEARD_FROM = HEARD_FROM;
