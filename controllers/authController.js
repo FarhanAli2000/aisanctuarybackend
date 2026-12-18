@@ -1,6 +1,7 @@
 const asyncHandler = require('express-async-handler');
 const User = require('../models/User');
 const StudentProfile = require('../models/StudentProfile');
+const TeacherProfile = require('../models/TeacherProfile');
 const generateToken = require('../utils/generateToken');
 
 const authPayload = (user) => ({
@@ -29,7 +30,7 @@ const login = asyncHandler(async (req, res) => {
     throw new Error('Invalid email or password');
   }
 
-  if (!user.isActive) {
+  if (!user.isActive || (user.role === 'teacher' && (await TeacherProfile.exists({ user: user._id, isActive: false })))) {
     res.status(403);
     throw new Error('This account has been deactivated. Contact the admin.');
   }

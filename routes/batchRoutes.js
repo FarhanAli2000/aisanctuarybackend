@@ -15,7 +15,7 @@ router.route('/').get(getBatches).post(allowRoles('admin'), createBatch);
 
 router
   .route('/:id')
-  .get(getBatchById)
+  .get(allowRoles('admin', 'founder', 'teacher'), getBatchById)
   .put(allowRoles('admin'), updateBatch);
 
 module.exports = router;
